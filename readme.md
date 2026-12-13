@@ -63,10 +63,12 @@ by [SoCalifornian](https://github.com/surfbryce).
 
 ~~The original project hooked into the [Spicy Lyrics](https://github.com/Spikerko/spicy-lyrics) API by [Spikerko](https://github.com/Spikerko).~~ (Deprecated in favor of open-source providers).
 
-### BiniLyrics & LRCLIB
+### Lyrics providers
 
-Lyrics are fetched from the open-source [BiniLyrics](https://lyrics-api.binimum.org) API
-with fallback to [LRCLIB](https://lrclib.net).
+Lyrics are fetched from the open-source [BiniLyrics](https://lyrics-api.binimum.org) API and
+[LyricsPlus](https://lyricsplus.binimum.org) first, for word-synced lyrics. When neither has synced
+lyrics, Spicy Card asks Spotify's own lyrics, then [AMLL](https://github.com/Steve-xmh/amll-ttml-db)
+and [LRCLIB](https://lrclib.net).
 
 ## License
 

@@ -12,9 +12,20 @@ const KanaTest    = /[\u3040-\u309F\u30A0-\u30FF]/  // hiragana/katakana
 const KoreanTest  = /[\uAC00-\uD7AF\u1100-\u11FF]/  // hangul
 const ChineseTest = /[\u4E00-\u9FFF]/               // CJK
 
-// Kuroshiro: init once, reuse
-const romajiConverter = new Kuroshiro()
-const romajiReady = romajiConverter.init(KuromojiAnalyzer)
+// Kuroshiro: built on the first Japanese track, then reused. Building it downloads Kuromoji and its
+// dictionary, so listeners who never play Japanese songs no longer pay for it at every start.
+let romajiConverter: Kuroshiro | null = null
+let romajiReady: Promise<void> | null = null
+
+function getRomajiConverter(): Promise<Kuroshiro> {
+	if (!romajiReady) {
+		const converter = new Kuroshiro()
+		romajiReady = converter.init(KuromojiAnalyzer).then(() => { romajiConverter = converter })
+		// A failed load (offline, CDN down) is tried again on the next Japanese track.
+		romajiReady.catch(() => { romajiReady = null })
+	}
+	return romajiReady.then(() => romajiConverter!)
+}
 
 export function detectCJKLanguage(response: any): "Japanese" | "Korean" | "Chinese" | undefined {
 	let hasCJK = false
@@ -58,8 +69,8 @@ async function romanize(text: string, language: "Japanese" | "Korean" | "Chinese
 	if (!text.trim()) return text
 
 	if (language === "Japanese") {
-		await romajiReady
-		return romajiConverter.convert(text, { to: "romaji", mode: "spaced" })
+		const converter = await getRomajiConverter()
+		return converter.convert(text, { to: "romaji", mode: "spaced" })
 	}
 
 	if (language === "Korean") {
@@ -112,5 +123,5 @@ export async function processRomanization(response: any): Promise<void> {
 }
 
 export function prewarmKuroshiro(): void {
-	romajiReady.catch(() => {})
+	getRomajiConverter().catch(() => {})
 }

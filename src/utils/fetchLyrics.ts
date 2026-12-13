@@ -1,5 +1,7 @@
 import { TransformedLyrics } from '../types/Lyrics'
-import { fetchBiniLyrics, TrackQuery } from './BiniLyrics'
+import { TrackQuery } from './BiniLyrics'
+import { findLyrics } from './LyricsChain'
+import { newLookupContext, ProviderUnavailable } from './providers/request'
 import { processRomanization, detectCJKLanguage } from './processLyrics'
 import { getLyricsFromCache, setLyricsCache, setLyricsCacheNegative } from './LyricsCache'
 import { populateSpotifyCredits } from './SpotifyCredits'
@@ -64,7 +66,9 @@ async function getTrackIsrc(trackId: string, item: any, meta: any): Promise<stri
 	}
 }
 
-export async function fetchAndAdaptLyrics(trackId: string): Promise<LyricsResult | null> {
+// Returns null when the track has no lyrics or the lookup was stopped by a track change. Throws
+// ProviderUnavailable when nothing was found while a provider was down, so the card can retry.
+export async function fetchAndAdaptLyrics(trackId: string, signal?: AbortSignal): Promise<LyricsResult | null> {
 	// Check cache first
 	const cached = getLyricsFromCache(trackId)
 	if (cached === null) {
@@ -100,6 +104,7 @@ export async function fetchAndAdaptLyrics(trackId: string): Promise<LyricsResult
 		}
 
 		const isrc = await getTrackIsrc(trackId, item, meta)
+		if (signal?.aborted) return null
 		console.info("[SpicyCardView] Lyrics lookup", {
 			trackId,
 			title: songTitle,
@@ -113,18 +118,23 @@ export async function fetchAndAdaptLyrics(trackId: string): Promise<LyricsResult
 			album: meta?.album_title || item?.album?.name,
 			durationMs: Number(meta?.duration || item?.duration || 0),
 			isrc,
-			spotifyId: trackId
+			spotifyId: trackId,
+			imageUri: typeof meta?.image_url === "string" && meta.image_url.startsWith("spotify:image:") ? meta.image_url : undefined
 		}
 
-		const lyrics = await fetchBiniLyrics(query)
+		const ctx = newLookupContext(signal)
+		const { lyrics, cacheable } = await findLyrics(query, ctx)
+		// A stopped lookup may have skipped providers, so its result is neither kept nor shown.
+		if (signal?.aborted) return null
 
 		if (!lyrics) {
+			if (ctx.unreachable.size > 0) throw new ProviderUnavailable([...ctx.unreachable].join(", "))
 			setLyricsCacheNegative(trackId)
 			return null
 		}
 
-		// Cache the adapted lyrics
-		setLyricsCache(trackId, lyrics)
+		// Cache the adapted lyrics, unless a provider that was down might have had better ones
+		if (cacheable) setLyricsCache(trackId, lyrics)
 
 		// Detect CJK language for romanization toggle
 		const cjkLanguage = detectCJKLanguage(lyrics)
@@ -141,8 +151,9 @@ export async function fetchAndAdaptLyrics(trackId: string): Promise<LyricsResult
 			  )
 			: Promise.resolve()
 
-		return { lyrics, romanizationReady, creditsReady: populateSpotifyCredits(trackId, lyrics) }
+		return { lyrics, romanizationReady, creditsReady: populateSpotifyCredits(trackId, lyrics, cacheable) }
 	} catch (error) {
+		if (error instanceof ProviderUnavailable) throw error
 		console.error("[SpicyCardView] fetchAndAdaptLyrics error:", error)
 		return null
 	}

@@ -2,13 +2,27 @@
 
 const CACHE_PREFIX = "SpicyCard/lyrics/v2/";
 const LEGACY_PREFIX = "SpicyCard/lyrics/";
-const TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
+const TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days for synced lyrics
+// "No lyrics" and unsynced lyrics are asked for again sooner, since providers keep adding songs.
+const NEGATIVE_TTL_MS = 60 * 60 * 1000; // 1 hour
+const STATIC_TTL_MS = 24 * 60 * 60 * 1000; // 1 day
 const MAX_CACHE_ENTRIES = 150;
 
 type CacheEntry = {
 	data: any;
 	fetchedAt: number;
 };
+
+function ttlFor(data: any): number {
+	if (data === null) return NEGATIVE_TTL_MS;
+	if (data?.Type === "Static") return STATIC_TTL_MS;
+	return TTL_MS;
+}
+
+// Entries saved by older versions carry no TTL; their age is checked against today's limits.
+function isExpired(entry: CacheEntry | null | undefined, now: number): boolean {
+	return !entry || typeof entry.fetchedAt !== "number" || isNaN(entry.fetchedAt) || now - entry.fetchedAt > ttlFor(entry.data);
+}
 
 // Tier 1: In-memory
 const memoryCache = new Map<string, CacheEntry>();
@@ -67,7 +81,7 @@ export function cleanupLyricsCache(): void {
 						continue;
 					}
 					const entry: CacheEntry = JSON.parse(raw);
-					if (!entry || typeof entry.fetchedAt !== "number" || isNaN(entry.fetchedAt) || now - entry.fetchedAt > TTL_MS) {
+					if (isExpired(entry, now)) {
 						localStorage.removeItem(key);
 						const trackId = key.slice(CACHE_PREFIX.length);
 						memoryCache.delete(trackId);
@@ -101,7 +115,7 @@ function storageGet(trackId: string): CacheEntry | null {
 		const raw = localStorage.getItem(key);
 		if (!raw) return null;
 		const entry: CacheEntry = JSON.parse(raw);
-		if (!entry || typeof entry.fetchedAt !== "number" || isNaN(entry.fetchedAt) || Date.now() - entry.fetchedAt > TTL_MS) {
+		if (isExpired(entry, Date.now())) {
 			localStorage.removeItem(key);
 			return null;
 		}
@@ -150,7 +164,7 @@ export function getLyricsFromCache(trackId: string): any | undefined {
 	// Tier 1: In-memory with TTL check and LRU order refresh
 	const mem = memoryCache.get(trackId);
 	if (mem) {
-		if (typeof mem.fetchedAt !== "number" || isNaN(mem.fetchedAt) || now - mem.fetchedAt > TTL_MS) {
+		if (isExpired(mem, now)) {
 			memoryCache.delete(trackId);
 			localStorage.removeItem(CACHE_PREFIX + trackId);
 		} else {

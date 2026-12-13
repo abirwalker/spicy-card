@@ -1,6 +1,6 @@
 {
   "name": "Spicy Card",
-  "description": "Synced lyrics card view in Spotify's sidebar. Powered by open-source BiniLyrics and LRCLIB with support for line-synced, syllable-synced, and static lyrics. Includes romanization for Japanese, Korean, and Chinese.",
+  "description": "Synced lyrics card view in Spotify's sidebar. Powered by open-source BiniLyrics, LyricsPlus, AMLL and LRCLIB, plus Spotify's own lyrics, with support for line-synced, syllable-synced, and static lyrics. Includes romanization for Japanese, Korean, and Chinese.",
   "preview": "preview.gif",
   "main": "Extension/Build/loader.js",
   "readme": "readme.md",
@@ -18,5 +18,5 @@
     "romanization",
     "synced-lyrics"
   ],
-  "version": "1.2.5"
+  "version": "1.2.6"
 }
