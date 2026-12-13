@@ -3,6 +3,7 @@ import { fetchBiniLyrics, TrackQuery } from './BiniLyrics'
 import { processRomanization, detectCJKLanguage } from './processLyrics'
 import { getLyricsFromCache, setLyricsCache, setLyricsCacheNegative } from './LyricsCache'
 import { populateSpotifyCredits } from './SpotifyCredits'
+import { lookupSpotifyIsrc } from './SpotifyIsrc'
 
 export type LyricsResult = {
 	lyrics: TransformedLyrics
@@ -53,18 +54,14 @@ async function getTrackIsrc(trackId: string, item: any, meta: any): Promise<stri
 	const embedded = findIsrc(meta) ?? findIsrc(item)
 	if (embedded) return embedded
 
+	// Player data rarely carries the ISRC, so ask Spotify's track metadata (spclient metadata/4) for it,
+	// as Liquid Lyrics does. It replaces the old sp://metadata Cosmos call at the same cost: one request
+	// with a 1.5 second limit, now cached per track. Title and artist lookup still runs without it.
 	try {
-		const metadata = await Promise.race([
-			Spicetify.CosmosAsync.get(`sp://metadata/track/${trackId}`),
-			new Promise<undefined>((_, reject) => setTimeout(() => reject(new Error("Cosmos timeout")), 1500))
-		])
-		const isrc = findIsrc(metadata)
-		if (isrc) return isrc
+		return await lookupSpotifyIsrc(trackId)
 	} catch {
-		// Cosmos metadata is optional; title and artist lookup can still continue.
+		return undefined
 	}
-
-	return undefined
 }
 
 export async function fetchAndAdaptLyrics(trackId: string): Promise<LyricsResult | null> {

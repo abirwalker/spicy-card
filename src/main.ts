@@ -8,13 +8,21 @@ import { fetchAndAdaptLyrics } from "./utils/fetchLyrics";
 import { cleanupLyricsCache, getLyricsFromCache } from "./utils/LyricsCache";
 import CardView from "./components/CardView";
 import NoLyricsCard from "./components/NoLyricsCard";
+import { claimInstance, originOf, ownSource, releaseInstance, type Instance } from "./utils/Instance";
+import { checkInstalls, isMarkedClean } from "./utils/Marketplace";
 
-// Load SpicyLyrics font
+const VERSION = __SPICY_CARD_VERSION__;
+const IS_DEV = process.env.NODE_ENV === "development";
+// Every build writes its CSS into this one element, so a copy that loads later overwrites it.
+const STYLE_ID = "spicy_card_styles";
+// The file this copy was loaded from, so it can tell a Marketplace install from a file copy.
+const SOURCE = ownSource();
+
+// Load SpicyLyrics font (added once this copy is the one running)
 const fontLink = document.createElement("link");
 fontLink.rel = "stylesheet";
 fontLink.type = "text/css";
 fontLink.href = "https://fonts.spikerko.org/spicy-lyrics/source.css";
-document.head.appendChild(fontLink);
 
 const SpotifyCardViewQuery = [
   '[data-testid="lyrics-npv-section"]',
@@ -173,6 +181,7 @@ function getActiveCardEl(): HTMLElement | null {
 }
 
 function mountActiveCard(): void {
+  if (disposed) return;
   const npv = GetNPVElement();
   if (!npv) return;
   hideNativeLyrics(npv);
@@ -185,6 +194,8 @@ function mountActiveCard(): void {
 
 let observedSidebar: Element | null = null;
 let sidebarObserver: MutationObserver | null = null;
+let topObserver: MutationObserver | null = null;
+let disposed = false;
 
 function attachSidebarObserver(): void {
   const sidebar = GetNPVObserverRoot();
@@ -226,10 +237,10 @@ function attachWatchers(): void {
   let watchingSubtree = false;
   const observeTop = () => {
     watchingSubtree = topContainer === null || observedSidebar === null;
-    topObserver.observe(watchRoot, { childList: true, subtree: watchingSubtree });
+    observer.observe(watchRoot, { childList: true, subtree: watchingSubtree });
   };
 
-  const topObserver = new MutationObserver((records) => {
+  const observer = new MutationObserver((records) => {
     if (observedSidebar === null) {
       attachSidebarObserver();
       if (observedSidebar !== null && watchingSubtree && topContainer !== null) observeTop();
@@ -254,6 +265,7 @@ function attachWatchers(): void {
     }
   });
 
+  topObserver = observer;
   observeTop();
 }
 
@@ -261,6 +273,7 @@ let currentFetchId = 0;
 let lastFetchedTrackId: string | null = null;
 
 async function onSongChange(): Promise<void> {
+  if (disposed) return;
   const initialTrackId = getCurrentTrackId();
   if (initialTrackId && initialTrackId === lastFetchedTrackId) return;
 
@@ -335,21 +348,89 @@ async function onSongChange(): Promise<void> {
   mountActiveCard();
 }
 
+const handleSongChange = () => {
+  void onSongChange();
+};
+
+let checkTimer: ReturnType<typeof setTimeout> | undefined;
+let forceCheck = false;
+
+// Copies finish loading at different times; one check after they settle sees all of them.
+// A dev build skips it: its version is the release still being built.
+function scheduleInstallCheck(force: boolean): void {
+  if (IS_DEV) return;
+  forceCheck ||= force;
+  clearTimeout(checkTimer);
+  checkTimer = setTimeout(() => {
+    if (!forceCheck && isMarkedClean(VERSION)) return;
+    forceCheck = false;
+    void checkInstalls(VERSION).then((removed) => {
+      if (removed) console.info(`[SpicyCardView] Removed ${removed} extra Marketplace install(s); takes effect next start.`);
+    });
+  }, 2000);
+}
+
+let ownCss: string | null = null;
+function restoreOwnCss(): void {
+  if (ownCss === null) return;
+  const style = document.getElementById(STYLE_ID);
+  if (style && style.textContent !== ownCss) style.textContent = ownCss;
+}
+
+function dispose(): void {
+  disposed = true;
+  currentFetchId++;
+  clearTimeout(checkTimer);
+  Spicetify.Player.removeEventListener("songchange", handleSongChange);
+  sidebarObserver?.disconnect();
+  sidebarObserver = null;
+  observedSidebar = null;
+  topObserver?.disconnect();
+  topObserver = null;
+  activeLoadingCard?.remove();
+  activeLoadingCard = null;
+  existingCard?.Destroy();
+  existingCard = null;
+  fontLink.remove();
+  releaseInstance(instance);
+}
+
+const instance: Instance = {
+  version: VERSION,
+  origin: originOf(SOURCE, IS_DEV),
+  source: SOURCE,
+  dispose,
+  noticeCopy(copy) {
+    console.info("[SpicyCardView] Another copy loaded:", copy);
+    // The other copy wrote its CSS into the shared style element; put this copy's back.
+    restoreOwnCss();
+    scheduleInstallCheck(true);
+  },
+};
+
 async function init() {
+  // The build injects its CSS right after the call that starts this function, so yield once to read it.
+  await Promise.resolve();
+  ownCss = document.getElementById(STYLE_ID)?.textContent ?? null;
+
   await waitForSpicetify();
+
+  // A newer (or Marketplace) copy is already running; this one stays out of the way.
+  if (!claimInstance(instance)) return;
+  restoreOwnCss();
+  document.head.appendChild(fontLink);
 
   // Run cleanup once on startup to prune old v1 keys, expired v2 entries, and enforce LRU cache limit
   cleanupLyricsCache();
 
   attachWatchers();
 
-  Spicetify.Player.addEventListener("songchange", () => {
-    void onSongChange();
-  });
+  Spicetify.Player.addEventListener("songchange", handleSongChange);
 
   void onSongChange();
+  scheduleInstallCheck(false);
 
-  if (process.env.NODE_ENV === "development") {
+  if (IS_DEV) {
     Spicetify.showNotification("Spicy Card: Dev Mode", false, 3000);
   }
 }

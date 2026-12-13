@@ -1,5 +1,11 @@
 # Changelog
 
+## [v1.2.5] - 2026-12-13
+
+- Lyrics are now matched by the track's ISRC from Spotify's own track metadata, which replaces the old metadata call and is cached per track. An ISRC hit is used only when its length and its title or an artist agree, and a hit that isn't word-synced still lets the title search look for one, within the same three-download budget.
+- Every Marketplace install now runs the current release: all published build paths hold one loader (`Extension/Build/loader.js`), which reads the version from `manifest.json` and loads that release's tagged file, or the branch copy once a day until the tag is pushed.
+- When more than one copy of Spicy Card loads, only the newest one runs; older copies stop and the running copy keeps its own styles. Extra Marketplace installs are removed from Marketplace's list, taking effect from the next start.
+
 ## [v1.2.4] - 2026-10-18
 
 - Resolved Spotify localStorage quota exhaustion (QuotaExceededError) that caused blank white screens on startup (closes #2).

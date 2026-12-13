@@ -789,29 +789,100 @@ async function fetchAmllLyrics(query: TrackQuery): Promise<TransformedLyrics | n
 	return staticCandidate
 }
 
-async function fetchBiniSource(query: TrackQuery, cleanIsrc?: string): Promise<TransformedLyrics | null> {
-	let results: BiniItem[] = []
+// Ported from Liquid Lyrics: an ISRC hit is accepted only when its length agrees and its title or an
+// artist matches, which guards against recordings filed under the wrong ISRC.
+const MAX_ISRC_DURATION_DIFF_S = 10
 
+function artistNamesForMatch(value: string): string[] {
+	return value
+		.split(/\s*(?:,|&|\band\b|\bx\b|\bfeat\.?|\bft\.?|\bwith\b)\s*/i)
+		.map(name => normalizeMatchText(name))
+		.filter(Boolean)
+}
+
+export function isPlausibleIsrcHit(item: BiniItem, query: TrackQuery): boolean {
+	if (typeof query.durationMs === "number" && query.durationMs > 0 && typeof item.duration === "number" && item.duration > 0 &&
+		Math.abs(item.duration - query.durationMs / 1000) > MAX_ISRC_DURATION_DIFF_S) return false
+
+	const wantedTitle = normalizeMatchText(cleanTitleForSearch(query.title))
+	const candidateTitle = normalizeMatchText(cleanTitleForSearch(item.track_name ?? ""))
+	if (wantedTitle && candidateTitle &&
+		(wantedTitle === candidateTitle || wantedTitle.includes(candidateTitle) || candidateTitle.includes(wantedTitle))) return true
+
+	const candidateArtist = normalizeMatchText(item.artist_name)
+	if (!candidateArtist) return false
+	const candidateArtists = artistNamesForMatch(item.artist_name ?? "")
+	return artistNamesForMatch(query.artist).some(wanted =>
+		candidateArtists.includes(wanted) || candidateArtist.includes(wanted))
+}
+
+async function searchBini(params: string): Promise<BiniItem[] | null> {
+	const res = await fetchWithTimeout(`${BINILYRICS_API}/getLyrics?${params}`)
+	if (!res.ok) return null
+	const body = await res.json()
+	return Array.isArray(body?.results) && body.results.length > 0 ? body.results : null
+}
+
+async function fetchBiniSource(query: TrackQuery, cleanIsrc?: string): Promise<TransformedLyrics | null> {
+	let lineCandidate: TransformedLyrics | null = null
+	let staticCandidate: TransformedLyrics | null = null
+	// One budget across both passes, so trying the ISRC first never downloads more lyric files than before.
+	const seen = new Set<string>()
+	let attempted = 0
+
+	// Returns word-synced lyrics at once; line-synced lyrics too when acceptLine is set.
+	const tryItems = async (items: BiniItem[], acceptLine: boolean): Promise<TransformedLyrics | null> => {
+		for (const item of items) {
+			if (typeof item?.lyricsUrl !== "string" || !item.lyricsUrl || seen.has(item.lyricsUrl)) continue
+			if (attempted >= 3) break
+			seen.add(item.lyricsUrl)
+			attempted++
+
+			try {
+				const lyrRes = await fetchWithTimeout(item.lyricsUrl)
+				if (!lyrRes.ok) continue
+				const ttml = await lyrRes.text()
+				if (!ttml.includes("<p")) continue
+
+				const parsed = parseTTML(ttml)
+				if (!parsed) continue
+				if (parsed.Type === "Syllable") return parsed
+				if (parsed.Type === "Line") {
+					// A line-synced hit by ISRC is the surer match, so it stays ahead of one found by title.
+					if (acceptLine) return lineCandidate ?? parsed
+					lineCandidate ??= parsed
+				} else {
+					staticCandidate ??= parsed
+				}
+			} catch {
+				continue
+			}
+		}
+		return null
+	}
+
+	let isrcResults: BiniItem[] | null = null
 	if (cleanIsrc) {
 		try {
-			const isrcRes = await fetchWithTimeout(
-				`${BINILYRICS_API}/getLyrics?isrc=${encodeURIComponent(cleanIsrc)}`
-			)
-			if (isrcRes.ok) {
-				const body = await isrcRes.json()
-				if (Array.isArray(body?.results) && body.results.length > 0) {
-					results = body.results
-				}
-			}
+			isrcResults = await searchBini(`isrc=${encodeURIComponent(cleanIsrc)}`)
 		} catch {
 			// Continue to title + artist search
+		}
+		if (isrcResults) {
+			const isrcItems = isrcResults
+				.filter(item => isPlausibleIsrcHit(item, query))
+				.sort((a, b) => Number(b.timing_type?.toLowerCase() === "word") - Number(a.timing_type?.toLowerCase() === "word"))
+			const wordSynced = await tryItems(isrcItems, false)
+			if (wordSynced) return wordSynced
 		}
 	}
 
 	const song = query.title?.trim() ?? ""
 	const artist = query.artist?.trim() ?? ""
 
-	if (results.length === 0 && song) {
+	// Title search runs when the ISRC found nothing usable or nothing word-synced, as in Liquid Lyrics.
+	let results: BiniItem[] = []
+	if (song && attempted < 3) {
 		const cleanedSong = cleanTitleForSearch(song)
 		const primaryArtist = artist.split(",")[0].trim()
 		const cleanArtist = artist.replace(/,/g, " ").replace(/\s+/g, " ").trim()
@@ -823,52 +894,34 @@ async function fetchBiniSource(query: TrackQuery, cleanIsrc?: string): Promise<T
 		].filter((q): q is string => Boolean(q))
 
 		for (const q of queriesToTry) {
-			const res = await fetchWithTimeout(
-				`${BINILYRICS_API}/getLyrics?q=${encodeURIComponent(q)}`
-			)
-			if (res.ok) {
-				const body = await res.json()
-				if (Array.isArray(body?.results) && body.results.length > 0) {
-					results = body.results
+			try {
+				const found = await searchBini(`q=${encodeURIComponent(q)}`)
+				if (found) {
+					results = found
 					break
 				}
+			} catch (error) {
+				// Before, a failed title search ended BiniLyrics; keep that, unless the ISRC pass already found lyrics.
+				if (lineCandidate || staticCandidate) break
+				throw error
 			}
 		}
 	}
 
-	if (results.length === 0) return null
-
-	const candidates = results.filter(item => !hasUnexpectedVersion(item, query) && isValidBiniCandidate(item, query))
-	const ranked = [...candidates].sort((a, b) => {
-		const aIsrc = a.isrc?.replace(/[^a-zA-Z0-9]/g, "").toUpperCase()
-		const bIsrc = b.isrc?.replace(/[^a-zA-Z0-9]/g, "").toUpperCase()
-		if (cleanIsrc && aIsrc === cleanIsrc) return -1
-		if (cleanIsrc && bIsrc === cleanIsrc) return 1
-		return scoreBiniItem(b, query) - scoreBiniItem(a, query)
-	})
-
-	let staticCandidate: TransformedLyrics | null = null
-
-	for (const item of ranked.slice(0, 3)) {
-		if (typeof item?.lyricsUrl !== "string" || !item.lyricsUrl) continue
-
-		try {
-			const lyrRes = await fetchWithTimeout(item.lyricsUrl)
-			if (!lyrRes.ok) continue
-			const ttml = await lyrRes.text()
-			if (!ttml.includes("<p")) continue
-
-			const parsed = parseTTML(ttml)
-			if (parsed) {
-				if (parsed.Type !== "Static") return parsed
-				if (!staticCandidate) staticCandidate = parsed
-			}
-		} catch {
-			continue
-		}
+	if (results.length > 0) {
+		const candidates = results.filter(item => !hasUnexpectedVersion(item, query) && isValidBiniCandidate(item, query))
+		const ranked = [...candidates].sort((a, b) => {
+			const aIsrc = a.isrc?.replace(/[^a-zA-Z0-9]/g, "").toUpperCase()
+			const bIsrc = b.isrc?.replace(/[^a-zA-Z0-9]/g, "").toUpperCase()
+			if (cleanIsrc && aIsrc === cleanIsrc) return -1
+			if (cleanIsrc && bIsrc === cleanIsrc) return 1
+			return scoreBiniItem(b, query) - scoreBiniItem(a, query)
+		})
+		const synced = await tryItems(ranked, true)
+		if (synced) return synced
 	}
 
-	return staticCandidate
+	return lineCandidate ?? staticCandidate
 }
 
 export async function fetchBiniLyrics(query: TrackQuery): Promise<TransformedLyrics | null> {

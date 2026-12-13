@@ -32,7 +32,7 @@ That's it! The extension will be automatically installed and enabled.
 
 If you prefer to install manually or want to use a development build:
 
-1. Download the extension file from `Extension/Build/(latest version)/spicy-card.js`
+1. Download the extension file from `Extension/Build/spicy-card.js`
 2. Locate your Spicetify extensions directory:
    - **Windows**: `%APPDATA%\spicetify\Extensions`
    - **macOS**: `~/.config/spicetify/Extensions`
