@@ -4,7 +4,7 @@
 const KUROMOJI_URL = "https://pkgs.spikerko.org/Kuromoji/Kuromoji@1.0.0.js"
 const KUROMOJI_DIC = "https://kuromoji.pkgs.spikerko.org"
 
-loadKuromoji().catch(() => {})
+// Loaded by init() on the first Japanese track, not when the extension starts.
 
 async function loadKuromoji(): Promise<void> {
 	if ((window as any).kuromoji) return

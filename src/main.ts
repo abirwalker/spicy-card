@@ -5,6 +5,7 @@ import "./styles/Lyrics.scss";
 
 import { CreateElement, ResetRomanization } from "./utils/Shared";
 import { fetchAndAdaptLyrics } from "./utils/fetchLyrics";
+import { ProviderUnavailable } from "./utils/providers/request";
 import { cleanupLyricsCache, getLyricsFromCache } from "./utils/LyricsCache";
 import CardView from "./components/CardView";
 import NoLyricsCard from "./components/NoLyricsCard";
@@ -271,21 +272,51 @@ function attachWatchers(): void {
 
 let currentFetchId = 0;
 let lastFetchedTrackId: string | null = null;
+// Stops the previous track's lookup when the track changes, so it sends no more requests.
+let activeLookup: AbortController | null = null;
 
-async function onSongChange(): Promise<void> {
+// When the lyrics servers could not be reached, the track is tried again after these delays,
+// and once more when the connection comes back. Ported from Liquid Lyrics.
+const RETRY_DELAYS_MS = [5000, 20000];
+let cancelRetry: (() => void) | null = null;
+
+function scheduleRetry(trackId: string, attempt: number): void {
+  cancelRetry?.();
+  const retry = () => {
+    cancelRetry?.();
+    if (disposed || getCurrentTrackId() !== trackId) return;
+    void onSongChange({ retryAttempt: attempt + 1 });
+  };
+  const delay = RETRY_DELAYS_MS[attempt];
+  const timer = delay === undefined ? undefined : setTimeout(retry, delay);
+  window.addEventListener("online", retry);
+  cancelRetry = () => {
+    clearTimeout(timer);
+    window.removeEventListener("online", retry);
+    cancelRetry = null;
+  };
+}
+
+async function onSongChange(options: { retryAttempt?: number } = {}): Promise<void> {
   if (disposed) return;
+  const retryAttempt = options.retryAttempt ?? 0;
   const initialTrackId = getCurrentTrackId();
-  if (initialTrackId && initialTrackId === lastFetchedTrackId) return;
+  if (!retryAttempt && initialTrackId && initialTrackId === lastFetchedTrackId) return;
 
   const fetchId = ++currentFetchId;
+  cancelRetry?.();
+  activeLookup?.abort();
+  activeLookup = null;
 
-  // Clean previous card and loading skeleton
-  activeLoadingCard?.remove();
-  activeLoadingCard = null;
-  existingCard?.Destroy();
-  existingCard = null;
+  // Clean previous card and loading skeleton. A retry keeps the current card until it has an answer.
+  if (!retryAttempt) {
+    activeLoadingCard?.remove();
+    activeLoadingCard = null;
+    existingCard?.Destroy();
+    existingCard = null;
 
-  ResetRomanization();
+    ResetRomanization();
+  }
 
   let fetchTrackId = initialTrackId;
   if (!fetchTrackId) {
@@ -307,6 +338,7 @@ async function onSongChange(): Promise<void> {
 
   // Check if track is a streamed track once player data is populated
   if (!isStreamedTrack()) {
+    existingCard?.Destroy();
     lastFetchedTrackId = fetchTrackId;
     existingCard = new NoLyricsCard();
     mountActiveCard();
@@ -317,22 +349,42 @@ async function onSongChange(): Promise<void> {
   const isCacheHit = cached !== undefined;
 
   let loadingCard: HTMLDivElement | undefined;
-  if (!isCacheHit) {
+  if (!isCacheHit && !retryAttempt) {
     loadingCard = CreateElement<HTMLDivElement>(LoadingLyricsCard);
     activeLoadingCard = loadingCard;
     mountActiveCard();
   }
 
-  const result = await fetchAndAdaptLyrics(fetchTrackId);
+  const lookup = new AbortController();
+  activeLookup = lookup;
+  let result: Awaited<ReturnType<typeof fetchAndAdaptLyrics>> = null;
+  let unreachable = false;
+  try {
+    result = await fetchAndAdaptLyrics(fetchTrackId, lookup.signal);
+  } catch (error) {
+    if (!(error instanceof ProviderUnavailable)) throw error;
+    unreachable = true;
+  }
+  if (activeLookup === lookup) activeLookup = null;
 
   loadingCard?.remove();
   if (activeLoadingCard === loadingCard) {
     activeLoadingCard = null;
   }
 
-  if (fetchId !== currentFetchId) return;
+  if (fetchId !== currentFetchId || lookup.signal.aborted) return;
 
   lastFetchedTrackId = fetchTrackId;
+
+  if (unreachable) {
+    console.info(`[SpicyCardView] Lyrics servers unreachable for ${fetchTrackId}, will retry`);
+    scheduleRetry(fetchTrackId, retryAttempt);
+    // A retry that still finds the servers down leaves the card as it is.
+    if (retryAttempt && existingCard) return;
+  }
+
+  existingCard?.Destroy();
+  existingCard = null;
 
   if (result) {
     existingCard = new CardView(
@@ -380,6 +432,9 @@ function restoreOwnCss(): void {
 function dispose(): void {
   disposed = true;
   currentFetchId++;
+  cancelRetry?.();
+  activeLookup?.abort();
+  activeLookup = null;
   clearTimeout(checkTimer);
   Spicetify.Player.removeEventListener("songchange", handleSongChange);
   sidebarObserver?.disconnect();

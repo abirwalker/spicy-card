@@ -1,5 +1,14 @@
 # Changelog
 
+## [v1.2.6] - 2026-12-13
+
+- Spotify's own lyrics are now a source. Spicy Card hides Spotify's lyrics card, so songs that only Spotify had lyrics for used to show none. It's asked before AMLL and LRCLIB, and when it has synced lyrics those two aren't asked at all.
+- LyricsPlus is a new word-synced source, asked after BiniLyrics.
+- "No lyrics" is now kept for 1 hour and unsynced lyrics for 1 day, instead of 7 days. When a lyrics server can't be reached, nothing weaker is saved, and the track is tried again after 5 and 20 seconds and when the connection comes back.
+- Skipping a track stops the old lookup, so it sends no more requests.
+- The Japanese romanization dictionary loads the first time a Japanese song needs it, not at every start.
+- Titles with remaster, soundtrack or feature credits ("2011 Remaster", "(From ...)", "feat. ...") are searched again without them when nothing synced was found.
+
 ## [v1.2.5] - 2026-12-13
 
 - Lyrics are now matched by the track's ISRC from Spotify's own track metadata, which replaces the old metadata call and is cached per track. An ISRC hit is used only when its length and its title or an artist agree, and a hit that isn't word-synced still lets the title search look for one, within the same three-download budget.

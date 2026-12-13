@@ -44,7 +44,7 @@ async function fetchSongwriters(trackId: string): Promise<string[]> {
 	}
 }
 
-export async function populateSpotifyCredits(trackId: string, lyrics: TransformedLyrics): Promise<void> {
+export async function populateSpotifyCredits(trackId: string, lyrics: TransformedLyrics, persist = true): Promise<void> {
 	if (lyrics.SongWriters !== undefined) return
 	let request = requests.get(trackId)
 	if (!request) {
@@ -54,7 +54,8 @@ export async function populateSpotifyCredits(trackId: string, lyrics: Transforme
 	}
 	const writers = await request
 	lyrics.SongWriters = writers
-	if (writers.length > 0) {
+	// Lyrics that were not kept (a provider was down) stay out of the cache here too.
+	if (writers.length > 0 && persist) {
 		setLyricsCache(trackId, lyrics)
 	}
 }

@@ -9,6 +9,7 @@ import {
 	SyllableMetadata,
 	TextMetadata
 } from '../types/Lyrics'
+import { fetchWithTimeout, isAborted, LookupContext } from './providers/request'
 
 const BINILYRICS_API = "https://lyrics-api.binimum.org"
 const AMLL_API = "https://api.amll.dev/v1/lyrics"
@@ -25,6 +26,7 @@ export type TrackQuery = {
 	durationMs?: number
 	isrc?: string
 	spotifyId?: string
+	imageUri?: string
 }
 
 interface BiniItem {
@@ -619,24 +621,10 @@ function parsePlainLyrics(plainText: string): TransformedLyrics | null {
 	return result
 }
 
-async function fetchWithTimeout(
-	url: string,
-	timeoutMs: number = REQUEST_TIMEOUT_MS,
-	headers?: Record<string, string>
-): Promise<Response> {
-	const controller = new AbortController()
-	const timeoutId = setTimeout(() => controller.abort(), timeoutMs)
-	try {
-		return await fetch(url, { signal: controller.signal, headers })
-	} finally {
-		clearTimeout(timeoutId)
-	}
-}
-
-async function fetchLrclibLyrics(query: TrackQuery): Promise<TransformedLyrics | null> {
+export async function fetchLrclibLyrics(query: TrackQuery, ctx?: LookupContext): Promise<TransformedLyrics | null> {
 	const song = query.title.trim()
 	const artist = query.artist.trim()
-	if (!song || !artist) return null
+	if (!song || !artist || isAborted(ctx)) return null
 
 	let staticCandidate: TransformedLyrics | null = null
 
@@ -649,7 +637,7 @@ async function fetchLrclibLyrics(query: TrackQuery): Promise<TransformedLyrics |
 	}
 
 	try {
-		const res = await fetchWithTimeout(`${LRCLIB_API}/get?${params.toString()}`, REQUEST_TIMEOUT_MS, LRCLIB_HEADERS)
+		const res = await fetchWithTimeout(`${LRCLIB_API}/get?${params.toString()}`, REQUEST_TIMEOUT_MS, { headers: LRCLIB_HEADERS, provider: "lrclib", ctx })
 		if (res.ok) {
 			const data = await res.json()
 			if (data && typeof data === "object" && data.instrumental !== true) {
@@ -676,9 +664,10 @@ async function fetchLrclibLyrics(query: TrackQuery): Promise<TransformedLyrics |
 		].filter((q): q is string => Boolean(q))
 
 		for (const q of searchQueries) {
+			if (isAborted(ctx)) return null
 			const searchParams = new URLSearchParams()
 			searchParams.set("q", q)
-			const res = await fetchWithTimeout(`${LRCLIB_API}/search?${searchParams.toString()}`, REQUEST_TIMEOUT_MS, LRCLIB_HEADERS)
+			const res = await fetchWithTimeout(`${LRCLIB_API}/search?${searchParams.toString()}`, REQUEST_TIMEOUT_MS, { headers: LRCLIB_HEADERS, provider: "lrclib", ctx })
 			if (!res.ok) continue
 			const items = await res.json()
 			if (!Array.isArray(items) || items.length === 0) continue
@@ -719,12 +708,13 @@ async function fetchLrclibLyrics(query: TrackQuery): Promise<TransformedLyrics |
 	return staticCandidate
 }
 
-async function fetchAmllLyrics(query: TrackQuery): Promise<TransformedLyrics | null> {
+export async function fetchAmllLyrics(query: TrackQuery, ctx?: LookupContext): Promise<TransformedLyrics | null> {
 	let staticCandidate: TransformedLyrics | null = null
 
 	const fetchTtml = async (params: URLSearchParams): Promise<TransformedLyrics | null> => {
+		if (isAborted(ctx)) return null
 		try {
-			const response = await fetchWithTimeout(`${AMLL_API}/get?${params.toString()}`)
+			const response = await fetchWithTimeout(`${AMLL_API}/get?${params.toString()}`, REQUEST_TIMEOUT_MS, { provider: "amll", ctx })
 			if (!response.ok) return null
 			const body = await response.json()
 			const ttml = body?.data?.lyrics
@@ -756,7 +746,7 @@ async function fetchAmllLyrics(query: TrackQuery): Promise<TransformedLyrics | n
 		}
 	}
 
-	if (!query.title.trim() && !query.artist.trim()) return staticCandidate
+	if ((!query.title.trim() && !query.artist.trim()) || isAborted(ctx)) return staticCandidate
 
 	try {
 		const primaryArtist = query.artist.split(",")[0].trim()
@@ -765,7 +755,7 @@ async function fetchAmllLyrics(query: TrackQuery): Promise<TransformedLyrics | n
 		const params = new URLSearchParams()
 		params.set("q", searchQuery)
 		params.set("pageSize", "5")
-		const response = await fetchWithTimeout(`${AMLL_API}/search?${params.toString()}`)
+		const response = await fetchWithTimeout(`${AMLL_API}/search?${params.toString()}`, REQUEST_TIMEOUT_MS, { provider: "amll", ctx })
 		if (response.ok) {
 			const body = await response.json()
 			const items = Array.isArray(body?.data?.items) ? body.data.items : []
@@ -816,14 +806,16 @@ export function isPlausibleIsrcHit(item: BiniItem, query: TrackQuery): boolean {
 		candidateArtists.includes(wanted) || candidateArtist.includes(wanted))
 }
 
-async function searchBini(params: string): Promise<BiniItem[] | null> {
-	const res = await fetchWithTimeout(`${BINILYRICS_API}/getLyrics?${params}`)
+async function searchBini(params: string, ctx?: LookupContext): Promise<BiniItem[] | null> {
+	if (isAborted(ctx)) return null
+	const res = await fetchWithTimeout(`${BINILYRICS_API}/getLyrics?${params}`, REQUEST_TIMEOUT_MS, { provider: "binilyrics", ctx })
 	if (!res.ok) return null
 	const body = await res.json()
 	return Array.isArray(body?.results) && body.results.length > 0 ? body.results : null
 }
 
-async function fetchBiniSource(query: TrackQuery, cleanIsrc?: string): Promise<TransformedLyrics | null> {
+export async function fetchBiniSource(query: TrackQuery, ctx?: LookupContext): Promise<TransformedLyrics | null> {
+	const cleanIsrc = query.isrc?.replace(/[^a-zA-Z0-9]/g, "").toUpperCase() || undefined
 	let lineCandidate: TransformedLyrics | null = null
 	let staticCandidate: TransformedLyrics | null = null
 	// One budget across both passes, so trying the ISRC first never downloads more lyric files than before.
@@ -834,12 +826,12 @@ async function fetchBiniSource(query: TrackQuery, cleanIsrc?: string): Promise<T
 	const tryItems = async (items: BiniItem[], acceptLine: boolean): Promise<TransformedLyrics | null> => {
 		for (const item of items) {
 			if (typeof item?.lyricsUrl !== "string" || !item.lyricsUrl || seen.has(item.lyricsUrl)) continue
-			if (attempted >= 3) break
+			if (attempted >= 3 || isAborted(ctx)) break
 			seen.add(item.lyricsUrl)
 			attempted++
 
 			try {
-				const lyrRes = await fetchWithTimeout(item.lyricsUrl)
+				const lyrRes = await fetchWithTimeout(item.lyricsUrl, REQUEST_TIMEOUT_MS, { provider: "binilyrics", ctx })
 				if (!lyrRes.ok) continue
 				const ttml = await lyrRes.text()
 				if (!ttml.includes("<p")) continue
@@ -864,7 +856,7 @@ async function fetchBiniSource(query: TrackQuery, cleanIsrc?: string): Promise<T
 	let isrcResults: BiniItem[] | null = null
 	if (cleanIsrc) {
 		try {
-			isrcResults = await searchBini(`isrc=${encodeURIComponent(cleanIsrc)}`)
+			isrcResults = await searchBini(`isrc=${encodeURIComponent(cleanIsrc)}`, ctx)
 		} catch {
 			// Continue to title + artist search
 		}
@@ -895,7 +887,7 @@ async function fetchBiniSource(query: TrackQuery, cleanIsrc?: string): Promise<T
 
 		for (const q of queriesToTry) {
 			try {
-				const found = await searchBini(`q=${encodeURIComponent(q)}`)
+				const found = await searchBini(`q=${encodeURIComponent(q)}`, ctx)
 				if (found) {
 					results = found
 					break
@@ -922,59 +914,4 @@ async function fetchBiniSource(query: TrackQuery, cleanIsrc?: string): Promise<T
 	}
 
 	return lineCandidate ?? staticCandidate
-}
-
-export async function fetchBiniLyrics(query: TrackQuery): Promise<TransformedLyrics | null> {
-	const song = query.title?.trim() ?? ""
-	const artist = query.artist?.trim() ?? ""
-	const cleanIsrc = query.isrc?.replace(/[^a-zA-Z0-9]/g, "").toUpperCase()
-	if (!song && !artist && !cleanIsrc) return null
-
-	let staticFallback: TransformedLyrics | null = null
-
-	// 1. Primary: BiniLyrics (word-synced Apple Music TTML)
-	try {
-		const biniLyrics = await fetchBiniSource(query, cleanIsrc)
-		if (biniLyrics) {
-			if (biniLyrics.Type !== "Static") {
-				return biniLyrics
-			}
-			staticFallback = biniLyrics
-		}
-	} catch (error) {
-		console.warn("[SpicyCardView] BiniLyrics request failed:", error)
-	}
-
-	// 2. Secondary: AMLL (Apple Music-like Lyrics TTML database)
-	try {
-		const amllLyrics = await fetchAmllLyrics(query)
-		if (amllLyrics) {
-			if (amllLyrics.Type !== "Static") {
-				return amllLyrics
-			}
-			if (!staticFallback) {
-				staticFallback = amllLyrics
-			}
-		}
-	} catch (error) {
-		console.warn("[SpicyCardView] AMLL request failed:", error)
-	}
-
-	// 3. Tertiary: LRCLIB (LRC synced lyrics & plain text fallback)
-	try {
-		const lrclibLyrics = await fetchLrclibLyrics(query)
-		if (lrclibLyrics) {
-			if (lrclibLyrics.Type !== "Static") {
-				return lrclibLyrics
-			}
-			if (!staticFallback) {
-				staticFallback = lrclibLyrics
-			}
-		}
-	} catch (error) {
-		console.warn("[SpicyCardView] LRCLIB request failed:", error)
-	}
-
-	// All providers checked. If none provided synced lyrics, fall back to static lyrics if available.
-	return staticFallback
 }
