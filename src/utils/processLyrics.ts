@@ -1,12 +1,16 @@
-// Client-side romanization: mirrors Spicy Lyrics' ProcessLyrics.ts exactly.
-// All packages loaded from Spicy Lyrics' public CDN (pkgs.spikerko.org).
-// DO NOT use npm packages for romanization: they are Node.js only and won't work in browser.
+// Client-side romanization: mirrors Spicy Lyrics' ProcessLyrics.ts.
+// Korean is bundled, Chinese comes from jsDelivr (Spicy Lyrics' CDN as the fallback), and Japanese
+// still uses Spicy Lyrics' Kuromoji build: npm's kuromoji joins its dictionary URLs with path.join,
+// which turns "https://" into "https:/" in the browser.
 
 import Kuroshiro from 'kuroshiro'
+import { romanizeKorean } from "./romanize/korean"
 import * as KuromojiAnalyzer from './KuromojiAnalyzer'
 
-const AROMANIZE_URL = "https://pkgs.spikerko.org/aromanize/aromanize@1.0.0.js"
-const PINYIN_URL    = "https://pkgs.spikerko.org/pinyin/pinyin@4.0.0.mjs"
+// Chinese: the official pinyin 4.0.0 package from npm through jsDelivr (the CDN this extension already
+// loads from), with Spicy Lyrics' copy as the fallback. Korean is bundled (utils/romanize/korean.ts).
+const PINYIN_URL          = "https://cdn.jsdelivr.net/npm/pinyin@4.0.0/lib/umd/pinyin.js"
+const PINYIN_FALLBACK_URL = "https://pkgs.spikerko.org/pinyin/pinyin@4.0.0.mjs"
 
 const KanaTest    = /[\u3040-\u309F\u30A0-\u30FF]/  // hiragana/katakana
 const KoreanTest  = /[\uAC00-\uD7AF\u1100-\u11FF]/  // hangul
@@ -65,6 +69,46 @@ export function detectCJKLanguage(response: any): "Japanese" | "Korean" | "Chine
 	return hasCJK ? "Chinese" : undefined
 }
 
+type PinyinFn = (text: string, options: { segment: boolean; group: boolean }) => string[][] | string
+
+let pinyinLoad: Promise<PinyinFn> | null = null
+
+// Adds a classic script tag, as the loader does for the extension itself, and resolves once it ran.
+function loadScript(url: string): Promise<void> {
+	return new Promise((resolve, reject) => {
+		const script = document.createElement("script")
+		script.src = url
+		script.async = true
+		script.onload = () => resolve()
+		script.onerror = () => {
+			script.remove()
+			reject(new Error(`[SpicyCardView] Could not load ${url}`))
+		}
+		document.head.appendChild(script)
+	})
+}
+
+function loadPinyin(): Promise<PinyinFn> {
+	pinyinLoad ??= (async () => {
+		const existing = (window as any).pinyin?.pinyin
+		if (typeof existing === "function") return existing as PinyinFn
+		try {
+			await loadScript(PINYIN_URL)
+			const loaded = (window as any).pinyin?.pinyin
+			if (typeof loaded === "function") return loaded as PinyinFn
+			throw new Error("[SpicyCardView] pinyin did not register")
+		} catch (error) {
+			console.warn("[SpicyCardView] Pinyin from jsDelivr failed, using the fallback:", error)
+			const url = PINYIN_FALLBACK_URL
+			const pkg = await import(url) as any
+			return pkg.pinyin as PinyinFn
+		}
+	})()
+	// A failed load is tried again on the next Chinese song.
+	pinyinLoad.catch(() => { pinyinLoad = null })
+	return pinyinLoad
+}
+
 async function romanize(text: string, language: "Japanese" | "Korean" | "Chinese"): Promise<string> {
 	if (!text.trim()) return text
 
@@ -74,15 +118,12 @@ async function romanize(text: string, language: "Japanese" | "Korean" | "Chinese
 	}
 
 	if (language === "Korean") {
-		const url = AROMANIZE_URL
-		const pkg = await import(url) as any
-		return pkg.default(text, "RevisedRomanizationTransliteration")
+		return romanizeKorean(text)
 	}
 
 	if (language === "Chinese") {
-		const url = PINYIN_URL
-		const pkg = await import(url) as any
-		const result = pkg.pinyin(text, { segment: false, group: true })
+		const pinyin = await loadPinyin()
+		const result = pinyin(text, { segment: false, group: true })
 		return Array.isArray(result) ? result.join("-") : result
 	}
 

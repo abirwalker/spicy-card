@@ -14,6 +14,8 @@ export type LookupContext = {
 	signal?: AbortSignal
 	// Providers that timed out, failed to connect, or answered 429 or 5xx during this lookup.
 	unreachable: Set<string>
+	// Set when a provider says the exact recording has no vocals (LRCLIB's instrumental flag).
+	instrumental?: boolean
 }
 
 export const newLookupContext = (signal?: AbortSignal): LookupContext => ({ signal, unreachable: new Set() })

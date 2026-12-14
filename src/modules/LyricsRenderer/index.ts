@@ -1,6 +1,6 @@
 import { TransformedLyrics } from '../../types/Lyrics'
 import { Maid, Giveable } from '../../utils/Maid'
-import { OnPreRender } from '../../utils/Scheduler'
+import { OnPreRender, Timeout } from '../../utils/Scheduler'
 import { BaseVocals, SyncedVocals } from './Types.d'
 import { LyricsScroller, VocalGroups } from './LyricsScroller'
 import InterludeVisual from './Interlude'
@@ -8,6 +8,11 @@ import StaticVocals from './StaticVocals'
 import LineVocals from './LineVocals'
 import SyllableVocals from './SyllableVocals'
 import { getSmoothProgress } from '../../utils/PlayerPosition'
+
+// How long the loop keeps running every frame after a pause, resume or seek, so the lines finish moving.
+const SETTLE_MS = 2000
+// How often a paused or hidden card checks whether it should wake up again.
+const IDLE_CHECK_SECONDS = 0.25
 
 export default class LyricsRenderer implements Giveable {
 	private Maid: Maid = new Maid()
@@ -98,6 +103,23 @@ export default class LyricsRenderer implements Giveable {
 			let justSkippedByVocal = false
 			let lastFrameTime = -1
 			let lastAudioTimestamp = -1
+			// The loop runs every frame only while there is something to move: the song is playing and the
+			// card is on screen, or a pause or seek happened in the last couple of seconds and the lines are
+			// still settling. Otherwise it checks four times a second, so a paused song costs almost nothing.
+			let settleUntil = 0
+			let wasActive = false
+			const isActive = () =>
+				Spicetify.Player.isPlaying() && scrollContainer.isConnected && document.visibilityState === "visible"
+			const scheduleNext = (now: number) => {
+				const active = isActive()
+				if (active !== wasActive) settleUntil = now + SETTLE_MS
+				wasActive = active
+				if (active || now < settleUntil) {
+					this.Maid.Give(OnPreRender(animationLoop), "AnimationLoop")
+				} else {
+					this.Maid.Give(Timeout(IDLE_CHECK_SECONDS, animationLoop), "AnimationLoop")
+				}
+			}
 			const animationLoop = () => {
 				const now = performance.now()
 				const deltaTime = (lastFrameTime < 0) ? (1 / 60) : Math.min((now - lastFrameTime) / 1000, 0.05)
@@ -116,7 +138,8 @@ export default class LyricsRenderer implements Giveable {
 				if (skipped && justSkippedByVocal) justSkippedByVocal = false
 
 				lastAudioTimestamp = currentTimestamp
-				this.Maid.Give(OnPreRender(animationLoop), "AnimationLoop")
+				if (skipped) settleUntil = now + SETTLE_MS
+				scheduleNext(now)
 			}
 			this.Maid.Give(OnPreRender(animationLoop), "AnimationLoop")
 
