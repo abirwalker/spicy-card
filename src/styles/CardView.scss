@@ -234,6 +234,11 @@
 					cursor: not-allowed !important;
 					opacity: 0.5;
 				}
+
+				// "Try another source" spins while it looks.
+				&.Busy svg {
+					animation: SpicyCardSpin 0.8s linear infinite;
+				}
 			}
 		}
 	}
@@ -356,12 +361,17 @@
 	display: flex;
 	align-items: center;
 	justify-content: center;
-	height: 80px;
 	background-color: var(--background-tinted-base) !important;
 	border-radius: 8px;
 	padding: 16px;
 	position: relative;
 	z-index: 2;
+
+	flex-direction: column;
+	gap: 6px;
+	height: auto;
+	min-height: 80px;
+	box-sizing: border-box;
 
 	.NoLyricsMessage {
 		color: var(--spice-text);
@@ -371,4 +381,38 @@
 		margin: 0;
 		text-align: center;
 	}
+
+	&.Instrumental .NoLyricsMessage {
+		opacity: 0.75;
+	}
+
+	.NoLyricsAction {
+		padding: 2px 8px;
+		background: transparent;
+		border: none;
+		border-radius: 9999px;
+		color: var(--spice-subtext, var(--spice-text));
+		font-family: var(--encore-body-font-stack);
+		font-size: var(--encore-text-size-smaller, 0.75rem);
+		opacity: 0.6;
+		text-decoration: underline;
+		text-underline-offset: 2px;
+		cursor: pointer;
+		transition: opacity 0.1s ease, background-color 0.1s ease;
+
+		&:hover {
+			opacity: 1;
+			background-color: rgba(255, 255, 255, 0.08);
+		}
+
+		&:disabled {
+			opacity: 0.35;
+			cursor: default;
+			background: transparent;
+		}
+	}
+}
+
+@keyframes SpicyCardSpin {
+	to { transform: rotate(360deg); }
 }

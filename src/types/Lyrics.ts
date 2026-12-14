@@ -54,4 +54,6 @@ export type TransformedLyrics = {
 	Language: string
 	RomanizedLanguage?: RomanizedLanguage
 	SongWriters?: string[]
+	// The provider the lyrics came from (binilyrics, lyricsplus, amll, spotify, lrclib).
+	Source?: string
 } & Lyrics

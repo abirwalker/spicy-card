@@ -1,227 +1,218 @@
-// Two-tier lyrics cache: in-memory Map + LocalStorage with LRU eviction and cleanup
+// Two-tier lyrics cache: an in-memory Map in front of an IndexedDB store, as Liquid Lyrics keeps its cache
+// (src/storage/cache.ts). IndexedDB has room for far more than localStorage, which a full cache once
+// filled until Spotify went blank (issue #2). Without IndexedDB the memory tier still works on its own.
 
-const CACHE_PREFIX = "SpicyCard/lyrics/v2/";
-const LEGACY_PREFIX = "SpicyCard/lyrics/";
-const TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days for synced lyrics
+const DB_NAME = "spicy-card-cache"
+const DB_VERSION = 1
+const STORE = "lyrics"
+const LEGACY_PREFIX = "SpicyCard/lyrics/"
+
+const TTL_MS = 7 * 24 * 60 * 60 * 1000 // 7 days for synced lyrics and instrumental songs
 // "No lyrics" and unsynced lyrics are asked for again sooner, since providers keep adding songs.
-const NEGATIVE_TTL_MS = 60 * 60 * 1000; // 1 hour
-const STATIC_TTL_MS = 24 * 60 * 60 * 1000; // 1 day
-const MAX_CACHE_ENTRIES = 150;
+const NEGATIVE_TTL_MS = 60 * 60 * 1000 // 1 hour
+const STATIC_TTL_MS = 24 * 60 * 60 * 1000 // 1 day
+const MAX_STORED_ENTRIES = 300
+const MAX_MEMORY_ENTRIES = 100
+// The current track's lyrics load at startup, so the first cleanup waits until that is done.
+const PRUNE_DELAY_MS = 30_000
 
 type CacheEntry = {
-	data: any;
-	fetchedAt: number;
-};
+	trackId: string
+	data: any
+	fetchedAt: number
+}
 
 function ttlFor(data: any): number {
-	if (data === null) return NEGATIVE_TTL_MS;
-	if (data?.Type === "Static") return STATIC_TTL_MS;
-	return TTL_MS;
+	if (data === null) return NEGATIVE_TTL_MS
+	if (data?.Type === "Static") return STATIC_TTL_MS
+	return TTL_MS
 }
 
-// Entries saved by older versions carry no TTL; their age is checked against today's limits.
 function isExpired(entry: CacheEntry | null | undefined, now: number): boolean {
-	return !entry || typeof entry.fetchedAt !== "number" || isNaN(entry.fetchedAt) || now - entry.fetchedAt > ttlFor(entry.data);
+	return !entry || typeof entry.fetchedAt !== "number" || isNaN(entry.fetchedAt) || now - entry.fetchedAt > ttlFor(entry.data)
 }
 
-// Tier 1: In-memory
-const memoryCache = new Map<string, CacheEntry>();
+// --- Tier 1: memory ---
+const memoryCache = new Map<string, CacheEntry>()
 
-function pruneOldestEntries(count: number): void {
-	try {
-		const entries: { key: string; fetchedAt: number }[] = [];
-		const keys = Object.keys(localStorage);
-
-		for (const key of keys) {
-			if (!key.startsWith(CACHE_PREFIX)) continue;
-			try {
-				const raw = localStorage.getItem(key);
-				if (!raw) {
-					localStorage.removeItem(key);
-					continue;
-				}
-				const parsed = JSON.parse(raw);
-				entries.push({ key, fetchedAt: Number(parsed?.fetchedAt) || 0 });
-			} catch {
-				localStorage.removeItem(key);
-			}
-		}
-
-		entries.sort((a, b) => a.fetchedAt - b.fetchedAt);
-		const toRemove = Math.min(count, entries.length);
-		for (let i = 0; i < toRemove; i++) {
-			localStorage.removeItem(entries[i].key);
-			const trackId = entries[i].key.slice(CACHE_PREFIX.length);
-			memoryCache.delete(trackId);
-		}
-	} catch (err) {
-		console.warn("[SpicyCardView] Error during cache prune:", err);
+function rememberInMemory(entry: CacheEntry): void {
+	memoryCache.delete(entry.trackId)
+	memoryCache.set(entry.trackId, entry)
+	while (memoryCache.size > MAX_MEMORY_ENTRIES) {
+		const oldestKey = memoryCache.keys().next().value
+		if (oldestKey === undefined) break
+		memoryCache.delete(oldestKey)
 	}
 }
 
-// Cleans up legacy v1 keys, expired v2 entries, and enforces the max cache capacity
-export function cleanupLyricsCache(): void {
+// --- Tier 2: IndexedDB ---
+let dbPromise: Promise<IDBDatabase | null> | null = null
+
+function requestToPromise<T>(request: IDBRequest<T>): Promise<T> {
+	return new Promise((resolve, reject) => {
+		request.onsuccess = () => resolve(request.result)
+		request.onerror = () => reject(request.error)
+	})
+}
+
+// Lyrics saved by 1.2.6 and earlier lived in localStorage. They carry no source, which "Try another
+// source" needs, so they are dropped rather than moved; each song is looked up once more.
+function removeLegacyEntries(): void {
 	try {
-		const now = Date.now();
-		const validEntries: { key: string; fetchedAt: number }[] = [];
-		const keys = Object.keys(localStorage);
-
-		for (const key of keys) {
-			// Remove any old v1 keys that were saved before v1.2.0 prefix change
-			if (key.startsWith(LEGACY_PREFIX) && !key.startsWith(CACHE_PREFIX)) {
-				localStorage.removeItem(key);
-				continue;
-			}
-
-			if (key.startsWith(CACHE_PREFIX)) {
-				try {
-					const raw = localStorage.getItem(key);
-					if (!raw) {
-						localStorage.removeItem(key);
-						continue;
-					}
-					const entry: CacheEntry = JSON.parse(raw);
-					if (isExpired(entry, now)) {
-						localStorage.removeItem(key);
-						const trackId = key.slice(CACHE_PREFIX.length);
-						memoryCache.delete(trackId);
-					} else {
-						validEntries.push({ key, fetchedAt: entry.fetchedAt });
-					}
-				} catch {
-					localStorage.removeItem(key);
-				}
-			}
+		const legacy: string[] = []
+		for (let i = 0; i < localStorage.length; i++) {
+			const key = localStorage.key(i)
+			if (key?.startsWith(LEGACY_PREFIX)) legacy.push(key)
 		}
-
-		if (validEntries.length > MAX_CACHE_ENTRIES) {
-			validEntries.sort((a, b) => a.fetchedAt - b.fetchedAt);
-			const excess = validEntries.length - MAX_CACHE_ENTRIES;
-			for (let i = 0; i < excess; i++) {
-				localStorage.removeItem(validEntries[i].key);
-				const trackId = validEntries[i].key.slice(CACHE_PREFIX.length);
-				memoryCache.delete(trackId);
-			}
-		}
-	} catch (err) {
-		console.warn("[SpicyCardView] Error cleaning up lyrics cache:", err);
+		for (const key of legacy) localStorage.removeItem(key)
+	} catch (error) {
+		console.warn("[SpicyCardView] Could not remove old lyrics cache entries:", error)
 	}
 }
 
-// --- Tier 2: LocalStorage ---
-function storageGet(trackId: string): CacheEntry | null {
-	const key = CACHE_PREFIX + trackId;
-	try {
-		const raw = localStorage.getItem(key);
-		if (!raw) return null;
-		const entry: CacheEntry = JSON.parse(raw);
-		if (isExpired(entry, Date.now())) {
-			localStorage.removeItem(key);
-			return null;
-		}
-		return entry;
-	} catch {
+function openDb(): Promise<IDBDatabase | null> {
+	if (dbPromise) return dbPromise
+	dbPromise = new Promise<IDBDatabase | null>((resolve) => {
+		removeLegacyEntries()
+		let request: IDBOpenDBRequest
 		try {
-			localStorage.removeItem(key);
-		} catch {}
-		return null;
+			request = indexedDB.open(DB_NAME, DB_VERSION)
+		} catch (error) {
+			console.warn("[SpicyCardView] IndexedDB unavailable, lyrics are cached in memory only:", error)
+			resolve(null)
+			return
+		}
+		request.onupgradeneeded = () => {
+			const db = request.result
+			if (!db.objectStoreNames.contains(STORE)) {
+				const store = db.createObjectStore(STORE, { keyPath: "trackId" })
+				store.createIndex("fetchedAt", "fetchedAt")
+			}
+		}
+		request.onsuccess = () => {
+			const db = request.result
+			// Another copy of the extension upgrading the database closes this connection cleanly.
+			db.onversionchange = () => {
+				db.close()
+				dbPromise = null
+			}
+			resolve(db)
+		}
+		request.onerror = () => {
+			console.warn("[SpicyCardView] Could not open the lyrics cache:", request.error)
+			resolve(null)
+		}
+		request.onblocked = () => resolve(null)
+	})
+	return dbPromise
+}
+
+async function withStore<T>(mode: IDBTransactionMode, run: (store: IDBObjectStore) => Promise<T>): Promise<T | undefined> {
+	const db = await openDb()
+	if (!db) return undefined
+	try {
+		const transaction = db.transaction(STORE, mode)
+		const done = new Promise<void>((resolve, reject) => {
+			transaction.oncomplete = () => resolve()
+			transaction.onerror = () => reject(transaction.error)
+			transaction.onabort = () => reject(transaction.error)
+		})
+		const result = await run(transaction.objectStore(STORE))
+		await done
+		return result
+	} catch (error) {
+		console.warn("[SpicyCardView] Lyrics cache error:", error)
+		return undefined
 	}
 }
 
-function storageSet(trackId: string, entry: CacheEntry): void {
-	const key = CACHE_PREFIX + trackId;
-	try {
-		// Only check capacity when creating a new key, not on update
-		const isNewKey = localStorage.getItem(key) === null;
-		if (isNewKey) {
-			let v2KeyCount = 0;
-			for (let i = 0; i < localStorage.length; i++) {
-				const k = localStorage.key(i);
-				if (k && k.startsWith(CACHE_PREFIX)) v2KeyCount++;
-			}
-			if (v2KeyCount >= MAX_CACHE_ENTRIES) {
-				pruneOldestEntries(Math.max(1, v2KeyCount - MAX_CACHE_ENTRIES + 1));
-			}
-		}
+let pruneTimer: ReturnType<typeof setTimeout> | undefined
 
-		localStorage.setItem(key, JSON.stringify(entry));
-	} catch {
-		// If quota exceeded or storage blocked, aggressively evict oldest 25% and retry once
-		try {
-			pruneOldestEntries(Math.max(10, Math.floor(MAX_CACHE_ENTRIES * 0.25)));
-			localStorage.setItem(key, JSON.stringify(entry));
-		} catch {
-			// Silently fail if storage is permanently full to keep extension working
+function schedulePrune(delayMs: number): void {
+	clearTimeout(pruneTimer)
+	pruneTimer = setTimeout(() => void pruneStore(), delayMs)
+}
+
+// Removes expired entries, then the oldest ones past the limit.
+async function pruneStore(): Promise<void> {
+	const now = Date.now()
+	await withStore("readwrite", async (store) => {
+		const entries = await requestToPromise(store.getAll() as IDBRequest<CacheEntry[]>)
+		const valid: CacheEntry[] = []
+		for (const entry of entries) {
+			if (isExpired(entry, now)) store.delete(entry.trackId)
+			else valid.push(entry)
 		}
-	}
+		if (valid.length > MAX_STORED_ENTRIES) {
+			valid.sort((a, b) => a.fetchedAt - b.fetchedAt)
+			for (const entry of valid.slice(0, valid.length - MAX_STORED_ENTRIES)) store.delete(entry.trackId)
+		}
+	})
+}
+
+let unsavedSince = 0
+
+function storeEntry(entry: CacheEntry): void {
+	void withStore("readwrite", async (store) => {
+		store.put(entry)
+	}).then(() => {
+		// Pruning reads every entry, so it runs after a batch of new songs rather than after each one.
+		if (++unsavedSince >= 20) {
+			unsavedSince = 0
+			schedulePrune(5_000)
+		}
+	})
 }
 
 // --- Public API ---
 
-export function getLyricsFromCache(trackId: string): any | undefined {
-	const now = Date.now();
-
-	// Tier 1: In-memory with TTL check and LRU order refresh
-	const mem = memoryCache.get(trackId);
-	if (mem) {
-		if (isExpired(mem, now)) {
-			memoryCache.delete(trackId);
-			localStorage.removeItem(CACHE_PREFIX + trackId);
-		} else {
-			// Re-insert to keep Map in LRU order
-			memoryCache.delete(trackId);
-			memoryCache.set(trackId, mem);
-			return mem.data;
+// Returns the cached lyrics, null for a song cached as having none, or undefined when nothing is cached.
+export async function getLyricsFromCache(trackId: string): Promise<any | undefined> {
+	const now = Date.now()
+	const memory = memoryCache.get(trackId)
+	if (memory) {
+		if (!isExpired(memory, now)) {
+			rememberInMemory(memory)
+			return memory.data
 		}
+		memoryCache.delete(trackId)
 	}
 
-	// Tier 2: LocalStorage
-	const stored = storageGet(trackId);
-	if (stored) {
-		memoryCache.set(trackId, stored);
-		// Keep in-memory cache bounded as well
-		if (memoryCache.size > MAX_CACHE_ENTRIES) {
-			const oldestKey = memoryCache.keys().next().value;
-			if (oldestKey) memoryCache.delete(oldestKey);
-		}
-		return stored.data;
+	const stored = await withStore("readonly", (store) =>
+		requestToPromise(store.get(trackId) as IDBRequest<CacheEntry | undefined>)
+	)
+	if (!stored) return undefined
+	if (isExpired(stored, Date.now())) {
+		void withStore("readwrite", async (store) => { store.delete(trackId) })
+		return undefined
 	}
-
-	return undefined;
+	rememberInMemory(stored)
+	return stored.data
 }
 
 export function setLyricsCache(trackId: string, data: any): void {
-	const entry: CacheEntry = { data, fetchedAt: Date.now() };
-	memoryCache.delete(trackId);
-	memoryCache.set(trackId, entry);
-	if (memoryCache.size > MAX_CACHE_ENTRIES) {
-		const oldestKey = memoryCache.keys().next().value;
-		if (oldestKey) memoryCache.delete(oldestKey);
-	}
-	storageSet(trackId, entry);
+	const entry: CacheEntry = { trackId, data, fetchedAt: Date.now() }
+	rememberInMemory(entry)
+	storeEntry(entry)
 }
 
 export function setLyricsCacheNegative(trackId: string): void {
-	const entry: CacheEntry = { data: null, fetchedAt: Date.now() };
-	memoryCache.delete(trackId);
-	memoryCache.set(trackId, entry);
-	if (memoryCache.size > MAX_CACHE_ENTRIES) {
-		const oldestKey = memoryCache.keys().next().value;
-		if (oldestKey) memoryCache.delete(oldestKey);
-	}
-	storageSet(trackId, entry);
+	setLyricsCache(trackId, null)
 }
 
-export function clearLyricsCache(): void {
-	memoryCache.clear();
-	try {
-		const keys = Object.keys(localStorage);
-		for (const key of keys) {
-			if (key.startsWith(LEGACY_PREFIX)) {
-				localStorage.removeItem(key);
-			}
-		}
-	} catch (err) {
-		console.warn("[SpicyCardView] Failed to clear lyrics cache:", err);
-	}
+export function removeLyricsFromCache(trackId: string): void {
+	memoryCache.delete(trackId)
+	void withStore("readwrite", async (store) => { store.delete(trackId) })
+}
+
+// Opens the store, drops the old localStorage entries and prunes once the current track has loaded.
+export function cleanupLyricsCache(): void {
+	void openDb()
+	schedulePrune(PRUNE_DELAY_MS)
+}
+
+export async function clearLyricsCache(): Promise<void> {
+	memoryCache.clear()
+	removeLegacyEntries()
+	await withStore("readwrite", async (store) => { store.clear() })
 }

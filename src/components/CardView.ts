@@ -34,9 +34,31 @@ const RomanizationIcons = {
 	`.trim()
 }
 
+// Actions the card offers for the song it shows; main.ts carries them out.
+export type CardActions = {
+	// Looks the song up again without the provider these lyrics came from.
+	tryAnotherSource: () => Promise<void>
+	// Marks the song as having no vocals, so it shows the instrumental card from now on.
+	markInstrumental: () => void
+}
+
+const TryAnotherSourceIcon = `
+	<svg role="img" height="16" width="16" aria-hidden="true" viewBox="0 0 16 16" fill="currentColor">
+		<path d="M8 1.5a6.5 6.5 0 0 1 5.6 3.2V2.75a.75.75 0 0 1 1.5 0V6.5a.75.75 0 0 1-.75.75H10.6a.75.75 0 0 1 0-1.5h1.9A5 5 0 1 0 13 8.6a.75.75 0 0 1 1.48.25A6.5 6.5 0 1 1 8 1.5z"></path>
+	</svg>
+`.trim()
+
+const InstrumentalIcon = `
+	<svg role="img" height="16" width="16" aria-hidden="true" viewBox="0 0 16 16" fill="currentColor">
+		<path d="M13.5 1.1a.75.75 0 0 1 .5.7v8.95a2.75 2.75 0 1 1-1.5-2.45V4.2L6.5 5.55v6.7A2.75 2.75 0 1 1 5 9.8V3.4a.75.75 0 0 1 .58-.73l7.25-1.7a.75.75 0 0 1 .67.13z"></path>
+	</svg>
+`.trim()
+
 // Romanize button only shown when lyrics are expanded (inside Controls)
-const ExpandedControls = (hasRomanization: boolean) => `
+const ExpandedControls = (hasRomanization: boolean, hasActions: boolean) => `
 	<div class="Controls">
+		${hasActions ? `<button id="TryAnotherSource" class="ViewControl" aria-label="Try another source">${TryAnotherSourceIcon}</button>` : ''}
+		${hasActions ? `<button id="MarkInstrumental" class="ViewControl" aria-label="Mark as instrumental">${InstrumentalIcon}</button>` : ''}
 		${hasRomanization ? `<button id="Romanize" class="ViewControl"></button>` : ''}
 		<button id="Close" class="ViewControl">
 			<svg role="img" height="16" width="16" aria-hidden="true" viewBox="0 0 16 16" data-encore-id="icon" class="Svg-sc-ytk21e-0 Svg-img-16-icon"><path d="M1.47 1.47a.75.75 0 0 1 1.06 0L8 6.94l5.47-5.47a.75.75 0 1 1 1.06 1.06L9.06 8l5.47 5.47a.75.75 0 1 1-1.06 1.06L8 9.06l-5.47 5.47a.75.75 0 0 1-1.06-1.06L6.94 8 1.47 2.53a.75.75 0 0 1 0-1.06z"></path></svg>
@@ -69,6 +91,8 @@ export default class CardView implements Giveable {
 		RomanizeButton: HTMLButtonElement | null
 		SyncButton: HTMLButtonElement
 		CloseButton: HTMLButtonElement
+		TryAnotherSourceButton: HTMLButtonElement | null
+		MarkInstrumentalButton: HTMLButtonElement | null
 	}
 	private readonly RomanizeTooltip: any
 	private readonly LyricsContainer: HTMLDivElement
@@ -81,6 +105,7 @@ export default class CardView implements Giveable {
 		romanizationReady: Promise<void> = Promise.resolve(),
 		skipAnimation: boolean = false,
 		creditsReady: Promise<void> = Promise.resolve(),
+		actions?: CardActions,
 		insertAfter?: HTMLElement | null
 	) {
 		this.TransformedLyrics = transformedLyrics
@@ -93,13 +118,15 @@ export default class CardView implements Giveable {
 
 	const hasRomanization = transformedLyrics.RomanizedLanguage !== undefined
 		const expandedControlsContainer = this.Maid.Give(
-			CreateElement<HTMLDivElement>(ExpandedControls(hasRomanization))
+			CreateElement<HTMLDivElement>(ExpandedControls(hasRomanization, actions !== undefined))
 		)
 	this.ExpandedControls = {
 		Container: expandedControlsContainer,
 		RomanizeButton: expandedControlsContainer.querySelector<HTMLButtonElement>("#Romanize"),
 		SyncButton: this.Maid.Give(CreateElement<HTMLButtonElement>(SyncButtonHTML)),
 		CloseButton: expandedControlsContainer.querySelector<HTMLButtonElement>("#Close")!,
+		TryAnotherSourceButton: expandedControlsContainer.querySelector<HTMLButtonElement>("#TryAnotherSource"),
+		MarkInstrumentalButton: expandedControlsContainer.querySelector<HTMLButtonElement>("#MarkInstrumental"),
 	}
 
 		this.LyricsContainer = this.Maid.Give(CreateElement<HTMLDivElement>(LyricsContainer))
@@ -125,6 +152,12 @@ export default class CardView implements Giveable {
 
 			const syncTooltip = tippy(this.ExpandedControls.SyncButton, { ...tippyProps, content: "Sync to current line" })
 			this.Maid.Give(() => syncTooltip.destroy())
+
+			for (const button of [this.ExpandedControls.TryAnotherSourceButton, this.ExpandedControls.MarkInstrumentalButton]) {
+				if (!button) continue
+				const tooltip = tippy(button, { ...tippyProps, content: button.getAttribute("aria-label") })
+				this.Maid.Give(() => tooltip.destroy())
+			}
 
 				if (this.ExpandedControls.RomanizeButton) {
 					const romanizeTooltip = tippy(this.ExpandedControls.RomanizeButton, { ...tippyProps, content: "Enable Romanization" })
@@ -164,6 +197,23 @@ export default class CardView implements Giveable {
 			this.ShowLyricsButton.addEventListener("click", () => this.SetLyricsVisibility(true))
 			this.ExpandedControls.CloseButton.addEventListener("click", () => this.SetLyricsVisibility(false))
 
+			const tryButton = this.ExpandedControls.TryAnotherSourceButton
+			if (actions && tryButton) {
+				tryButton.addEventListener("click", () => {
+					if (tryButton.disabled) return
+					tryButton.disabled = true
+					tryButton.classList.add("Busy")
+					void actions.tryAnotherSource().finally(() => {
+						tryButton.disabled = false
+						tryButton.classList.remove("Busy")
+					})
+				})
+			}
+			const instrumentalButton = this.ExpandedControls.MarkInstrumentalButton
+			if (actions && instrumentalButton) {
+				instrumentalButton.addEventListener("click", () => actions.markInstrumental())
+			}
+
 			if (transformedLyrics.RomanizedLanguage !== undefined && this.ExpandedControls.RomanizeButton) {
 				const romanizedLanguage = transformedLyrics.RomanizedLanguage
 				this.ExpandedControls.RomanizeButton.addEventListener("click", async () => {
@@ -198,6 +248,8 @@ export default class CardView implements Giveable {
 			el.style.setProperty('box-shadow', 'none', 'important')
 		}
 		resetBtn(this.ExpandedControls.CloseButton)
+		if (this.ExpandedControls.TryAnotherSourceButton) resetBtn(this.ExpandedControls.TryAnotherSourceButton)
+		if (this.ExpandedControls.MarkInstrumentalButton) resetBtn(this.ExpandedControls.MarkInstrumentalButton)
 		if (this.ExpandedControls.RomanizeButton) {
 			resetBtn(this.ExpandedControls.RomanizeButton)
 		}

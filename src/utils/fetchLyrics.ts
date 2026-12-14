@@ -4,6 +4,7 @@ import { findLyrics } from './LyricsChain'
 import { newLookupContext, ProviderUnavailable } from './providers/request'
 import { processRomanization, detectCJKLanguage } from './processLyrics'
 import { getLyricsFromCache, setLyricsCache, setLyricsCacheNegative } from './LyricsCache'
+import { getSkippedSources, isMarkedInstrumental } from './TrackMarks'
 import { populateSpotifyCredits } from './SpotifyCredits'
 import { lookupSpotifyIsrc } from './SpotifyIsrc'
 
@@ -13,6 +14,30 @@ export type LyricsResult = {
 	// CardView awaits this before re-rendering when the user clicks romanize.
 	romanizationReady: Promise<void>
 	creditsReady: Promise<void>
+}
+
+// A song with no vocals: marked by the listener, or reported by LRCLIB's exact match.
+export type InstrumentalResult = {
+	instrumental: true
+	markedByUser: boolean
+}
+
+export const isInstrumentalResult = (value: unknown): value is InstrumentalResult =>
+	typeof value === "object" && value !== null && (value as InstrumentalResult).instrumental === true
+
+// What the cache holds for a song LRCLIB reports as instrumental.
+const INSTRUMENTAL_CACHE_VALUE = { Instrumental: true }
+
+function startRomanization(lyrics: TransformedLyrics): Promise<void> {
+	const cjkLanguage = detectCJKLanguage(lyrics)
+	if (cjkLanguage && !lyrics.RomanizedLanguage) lyrics.RomanizedLanguage = cjkLanguage
+	// Runs in the background; RomanizedText fields are filled in place, and CardView waits on this
+	// promise before switching to romanized text.
+	return cjkLanguage
+		? processRomanization(lyrics).catch((err) =>
+			console.warn("[SpicyCardView] Background romanization failed:", err)
+		  )
+		: Promise.resolve()
 }
 
 function cleanIsrc(value: unknown): string | undefined {
@@ -66,25 +91,29 @@ async function getTrackIsrc(trackId: string, item: any, meta: any): Promise<stri
 	}
 }
 
+export type FetchOptions = {
+	// Ask the providers again even when the cache has an answer ("Try another source").
+	skipCache?: boolean
+}
+
 // Returns null when the track has no lyrics or the lookup was stopped by a track change. Throws
 // ProviderUnavailable when nothing was found while a provider was down, so the card can retry.
-export async function fetchAndAdaptLyrics(trackId: string, signal?: AbortSignal): Promise<LyricsResult | null> {
-	// Check cache first
-	const cached = getLyricsFromCache(trackId)
-	if (cached === null) {
-		return null
-	}
-	if (cached !== undefined) {
-		const cjkLanguage = detectCJKLanguage(cached)
-		if (cjkLanguage && !cached.RomanizedLanguage) {
-			cached.RomanizedLanguage = cjkLanguage
+export async function fetchAndAdaptLyrics(
+	trackId: string,
+	signal?: AbortSignal,
+	options: FetchOptions = {}
+): Promise<LyricsResult | InstrumentalResult | null> {
+	if (isMarkedInstrumental(trackId)) return { instrumental: true, markedByUser: true }
+
+	if (!options.skipCache) {
+		const cached = await getLyricsFromCache(trackId)
+		if (signal?.aborted) return null
+		if (cached === null) return null
+		if (cached?.Instrumental === true) return { instrumental: true, markedByUser: false }
+		if (cached !== undefined) {
+			const romanizationReady = startRomanization(cached)
+			return { lyrics: cached, romanizationReady, creditsReady: populateSpotifyCredits(trackId, cached) }
 		}
-
-		const romanizationReady = cjkLanguage
-			? processRomanization(cached).catch(() => {})
-			: Promise.resolve()
-
-		return { lyrics: cached, romanizationReady, creditsReady: populateSpotifyCredits(trackId, cached) }
 	}
 
 	try {
@@ -105,11 +134,13 @@ export async function fetchAndAdaptLyrics(trackId: string, signal?: AbortSignal)
 
 		const isrc = await getTrackIsrc(trackId, item, meta)
 		if (signal?.aborted) return null
+		const skipped = getSkippedSources(trackId)
 		console.info("[SpicyCardView] Lyrics lookup", {
 			trackId,
 			title: songTitle,
 			artist: artistName,
-			isrc: isrc ?? "unavailable"
+			isrc: isrc ?? "unavailable",
+			...(skipped.size > 0 ? { skipped: [...skipped] } : {})
 		})
 
 		const query: TrackQuery = {
@@ -123,34 +154,26 @@ export async function fetchAndAdaptLyrics(trackId: string, signal?: AbortSignal)
 		}
 
 		const ctx = newLookupContext(signal)
-		const { lyrics, cacheable } = await findLyrics(query, ctx)
+		const { lyrics, instrumental, cacheable } = await findLyrics(query, ctx, skipped)
 		// A stopped lookup may have skipped providers, so its result is neither kept nor shown.
 		if (signal?.aborted) return null
 
+		if (instrumental) {
+			if (cacheable) setLyricsCache(trackId, INSTRUMENTAL_CACHE_VALUE)
+			return { instrumental: true, markedByUser: false }
+		}
+
 		if (!lyrics) {
 			if (ctx.unreachable.size > 0) throw new ProviderUnavailable([...ctx.unreachable].join(", "))
-			setLyricsCacheNegative(trackId)
+			// With sources skipped, "nothing left" says nothing about the song itself.
+			if (skipped.size === 0) setLyricsCacheNegative(trackId)
 			return null
 		}
 
 		// Cache the adapted lyrics, unless a provider that was down might have had better ones
 		if (cacheable) setLyricsCache(trackId, lyrics)
 
-		// Detect CJK language for romanization toggle
-		const cjkLanguage = detectCJKLanguage(lyrics)
-		if (cjkLanguage) {
-			lyrics.RomanizedLanguage = cjkLanguage
-		}
-
-		// Start romanization in background: don't await.
-		// RomanizedText fields are populated in-place on lyrics objects.
-		// romanizationReady resolves when done so CardView can wait on it if needed.
-		const romanizationReady = cjkLanguage
-			? processRomanization(lyrics).catch((err) =>
-				console.warn("[SpicyCardView] Background romanization failed:", err)
-			  )
-			: Promise.resolve()
-
+		const romanizationReady = startRomanization(lyrics)
 		return { lyrics, romanizationReady, creditsReady: populateSpotifyCredits(trackId, lyrics, cacheable) }
 	} catch (error) {
 		if (error instanceof ProviderUnavailable) throw error

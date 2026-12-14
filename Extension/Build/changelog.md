@@ -1,5 +1,14 @@
 # Changelog
 
+## [v1.2.7] - 2026-12-15
+
+- A "Try another source" button sits next to Romanize. It shows the same song's lyrics from the next source that has them, remembers that choice for the song, and goes back to the first source once none is left.
+- Songs with no vocals get their own card. LRCLIB's instrumental flag is trusted unless another source has synced lyrics, and any song can be marked instrumental (or unmarked) from its card.
+- The lyrics cache moved from localStorage to IndexedDB and keeps about 300 songs. Old localStorage entries are removed once, so each song is looked up one more time.
+- Korean romanization is now built in, and Chinese loads from jsDelivr with Spicy Lyrics' server as the fallback. Japanese still uses Spicy Lyrics' dictionary.
+- While the music is paused or the card is off screen, the lyrics stop redrawing every frame and only check four times a second.
+- "No lyrics" now shows a friendlier line, borrowed from Liquid Lyrics.
+
 ## [v1.2.6] - 2026-12-13
 
 - Spotify's own lyrics are now a source. Spicy Card hides Spotify's lyrics card, so songs that only Spotify had lyrics for used to show none. It's asked before AMLL and LRCLIB, and when it has synced lyrics those two aren't asked at all.

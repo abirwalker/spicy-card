@@ -4,11 +4,13 @@ import "./styles/simplebar.css";
 import "./styles/Lyrics.scss";
 
 import { CreateElement, ResetRomanization } from "./utils/Shared";
-import { fetchAndAdaptLyrics } from "./utils/fetchLyrics";
+import { fetchAndAdaptLyrics, isInstrumentalResult, type FetchOptions } from "./utils/fetchLyrics";
 import { ProviderUnavailable } from "./utils/providers/request";
-import { cleanupLyricsCache, getLyricsFromCache } from "./utils/LyricsCache";
-import CardView from "./components/CardView";
-import NoLyricsCard from "./components/NoLyricsCard";
+import { cleanupLyricsCache, getLyricsFromCache, removeLyricsFromCache } from "./utils/LyricsCache";
+import { getSkippedSources, isMarkedInstrumental, setMarkedInstrumental, setSkippedSources } from "./utils/TrackMarks";
+import { SOURCE_NAMES } from "./utils/LyricsChain";
+import CardView, { type CardActions } from "./components/CardView";
+import NoLyricsCard, { type NoLyricsOptions } from "./components/NoLyricsCard";
 import { claimInstance, originOf, ownSource, releaseInstance, type Instance } from "./utils/Instance";
 import { checkInstalls, isMarkedClean } from "./utils/Marketplace";
 
@@ -345,8 +347,9 @@ async function onSongChange(options: { retryAttempt?: number } = {}): Promise<vo
     return;
   }
 
-  const cached = getLyricsFromCache(fetchTrackId);
-  const isCacheHit = cached !== undefined;
+  // A song the listener marked instrumental needs no lookup, so it shows no loading card either.
+  const isCacheHit = isMarkedInstrumental(fetchTrackId) || (await getLyricsFromCache(fetchTrackId)) !== undefined;
+  if (fetchId !== currentFetchId) return;
 
   let loadingCard: HTMLDivElement | undefined;
   if (!isCacheHit && !retryAttempt) {
@@ -383,21 +386,150 @@ async function onSongChange(options: { retryAttempt?: number } = {}): Promise<vo
     if (retryAttempt && existingCard) return;
   }
 
+  showResult(fetchTrackId, result, !!loadingCard);
+}
+
+type FetchResult = Awaited<ReturnType<typeof fetchAndAdaptLyrics>>;
+
+// Replaces the card with the answer for trackId: lyrics, an instrumental card, or the no-lyrics card.
+function showResult(trackId: string, result: FetchResult, skipAnimation: boolean): void {
   existingCard?.Destroy();
   existingCard = null;
 
-  if (result) {
+  if (result && isInstrumentalResult(result)) {
+    existingCard = new NoLyricsCard(instrumentalOptions(trackId, result.markedByUser));
+  } else if (result) {
     existingCard = new CardView(
       result.lyrics,
       result.romanizationReady,
-      !!loadingCard,
-      result.creditsReady
+      skipAnimation,
+      result.creditsReady,
+      cardActions(trackId, result.lyrics.Source)
     );
   } else {
-    existingCard = new NoLyricsCard();
+    existingCard = new NoLyricsCard({
+      friendly: true,
+      action: { label: "Mark as instrumental", run: () => markInstrumental(trackId) },
+    });
   }
 
   mountActiveCard();
+}
+
+function instrumentalOptions(trackId: string, markedByUser: boolean): NoLyricsOptions {
+  if (markedByUser) {
+    return {
+      instrumental: true,
+      action: {
+        label: "Not instrumental? Show lyrics",
+        run: () => {
+          setMarkedInstrumental(trackId, false);
+          void lookAgain(trackId).then(notifyIfUnreachable);
+        },
+      },
+    };
+  }
+  // LRCLIB said the song has no vocals. Looking again leaves LRCLIB out, so its answer can't repeat.
+  return {
+    instrumental: true,
+    action: {
+      label: "Not instrumental? Look again",
+      run: () => {
+        setSkippedSources(trackId, [...getSkippedSources(trackId), "lrclib"]);
+        removeLyricsFromCache(trackId);
+        void lookAgain(trackId, { skipCache: true }).then(notifyIfUnreachable);
+      },
+    },
+  };
+}
+
+function cardActions(trackId: string, source: string | undefined): CardActions {
+  return {
+    tryAnotherSource: () => tryAnotherSource(trackId, source),
+    markInstrumental: () => markInstrumental(trackId),
+  };
+}
+
+function markInstrumental(trackId: string): void {
+  if (getCurrentTrackId() !== trackId) return;
+  setMarkedInstrumental(trackId, true);
+  currentFetchId++;
+  activeLookup?.abort();
+  activeLookup = null;
+  showResult(trackId, { instrumental: true, markedByUser: true }, true);
+}
+
+// Looks the current song up again for a button on its card. Returns "stale" when the song changed or
+// another lookup started meanwhile, so the caller leaves the card alone.
+async function lookAgain(
+  trackId: string,
+  options: FetchOptions = {},
+  show: (result: FetchResult) => boolean = () => true
+): Promise<"shown" | "stale" | "unreachable" | "declined"> {
+  if (disposed || getCurrentTrackId() !== trackId) return "stale";
+  const fetchId = ++currentFetchId;
+  cancelRetry?.();
+  activeLookup?.abort();
+  const lookup = new AbortController();
+  activeLookup = lookup;
+
+  let result: FetchResult = null;
+  try {
+    result = await fetchAndAdaptLyrics(trackId, lookup.signal, options);
+  } catch (error) {
+    if (activeLookup === lookup) activeLookup = null;
+    if (!(error instanceof ProviderUnavailable)) throw error;
+    return fetchId === currentFetchId ? "unreachable" : "stale";
+  }
+  if (activeLookup === lookup) activeLookup = null;
+  if (fetchId !== currentFetchId || lookup.signal.aborted || getCurrentTrackId() !== trackId) return "stale";
+  if (!show(result)) return "declined";
+
+  ResetRomanization();
+  showResult(trackId, result, true);
+  return "shown";
+}
+
+function notifyIfUnreachable(outcome: string): void {
+  if (outcome === "unreachable") Spicetify.showNotification("Couldn't reach the lyrics sources. Try again in a moment.");
+}
+
+const sourceName = (id: string | undefined) => (id && SOURCE_NAMES[id]) || "another source";
+
+// Moves the song past the provider its lyrics came from. When no provider is left, the skips are
+// cleared and the first provider's lyrics come back, so the button always cycles.
+async function tryAnotherSource(trackId: string, source: string | undefined): Promise<void> {
+  const before = getSkippedSources(trackId);
+  const skipped = new Set(before);
+  if (source) skipped.add(source);
+  setSkippedSources(trackId, skipped);
+
+  let found: string | undefined;
+  const outcome = await lookAgain(trackId, { skipCache: true }, (result) => {
+    if (!result || isInstrumentalResult(result)) return false;
+    found = result.lyrics.Source;
+    return true;
+  });
+  if (outcome === "stale") return;
+  if (outcome === "unreachable") {
+    setSkippedSources(trackId, before);
+    Spicetify.showNotification("Couldn't reach the other lyrics sources. Try again in a moment.");
+    return;
+  }
+  if (outcome === "shown") {
+    Spicetify.showNotification(`Now showing lyrics from ${sourceName(found)}`);
+    return;
+  }
+
+  // Nothing else had lyrics: go back to the first source.
+  setSkippedSources(trackId, []);
+  const back = await lookAgain(trackId, { skipCache: true });
+  if (back === "shown") {
+    Spicetify.showNotification("No other source has lyrics for this song, so it's back to the first one.");
+  } else if (back === "unreachable") {
+    setSkippedSources(trackId, before);
+    Spicetify.showNotification("Couldn't reach the lyrics sources. Try again in a moment.");
+  }
 }
 
 const handleSongChange = () => {

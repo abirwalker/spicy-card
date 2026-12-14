@@ -640,6 +640,12 @@ export async function fetchLrclibLyrics(query: TrackQuery, ctx?: LookupContext):
 		const res = await fetchWithTimeout(`${LRCLIB_API}/get?${params.toString()}`, REQUEST_TIMEOUT_MS, { headers: LRCLIB_HEADERS, provider: "lrclib", ctx })
 		if (res.ok) {
 			const data = await res.json()
+			// The exact-match endpoint marks recordings with no vocals. A search would only find other
+			// versions of the song, so the lookup stops here.
+			if (data && typeof data === "object" && data.instrumental === true) {
+				if (ctx) ctx.instrumental = true
+				return null
+			}
 			if (data && typeof data === "object" && data.instrumental !== true) {
 				if (typeof data.syncedLyrics === "string" && data.syncedLyrics.trim()) {
 					const parsed = parseLRC(data.syncedLyrics)
